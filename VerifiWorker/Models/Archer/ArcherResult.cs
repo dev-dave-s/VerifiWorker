@@ -20,7 +20,7 @@ namespace VerifiWorker.Models.Archer
         public string Target { get; set; } = null!;
         public string TargetUom { get; set; } = null!;
         public double Absorption { get; set; }
-        public DateTime BatchDischargeTime { get; set; }
+        public DateTime? BatchDischargeTime { get; set; }
         public string DispatchTicket { get; set; } = null!;
         public double Moisture { get; set; }
         public string DestinationId { get; set; } = null!;

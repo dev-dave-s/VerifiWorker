@@ -2,34 +2,31 @@ using Coravel;
 using Microsoft.Extensions.Configuration;
 using Serilog;
 using VerifiWorker;
+using VerifiWorker.Archer;
+using VerifiWorker.Models;
+using VerifiWorker.Verifi;
 
 
 try
 {
     var builder = Host.CreateApplicationBuilder(args);
 
-    builder.Services.Configure<ArcherConnectorOptions>(
-        builder.Configuration.GetSection(
-            key: nameof(ArcherConnectorOptions)));
-    builder.Services.Configure<VerifiConnectorOptions>(
-        builder.Configuration.GetSection(
-            key: nameof(VerifiConnectorOptions)));
-    builder.Services.Configure<VerifiConnectorLegacyOptions>(
-        builder.Configuration.GetSection(
-            key: nameof(VerifiConnectorLegacyOptions)));
+    builder.Services.Configure<List<PlantConfig>>(
+        builder.Configuration.GetSection("Plants"));
     builder.Services.AddSerilog((config) =>
     {
-        config.ReadFrom.Configuration(builder.Configuration);
+        config.ReadFrom.Configuration(builder.Configuration)
+            .Enrich.WithProperty("Application", "VerifiWorker");
+    });
+    builder.Services.AddHttpClient(nameof(VerifiConnector), client =>
+    {
+        client.BaseAddress = new Uri("https://hub.verificoncrete.com/api/");
     });
     builder.Services.AddTransient<ArcherConnector>();
     builder.Services.AddTransient<VerifiConnector>();
-    builder.Services.AddTransient<VerifiConnectorLegacy>();
     builder.Services.AddSingleton<TicketTracker>();
 
     builder.Services.AddScheduler();
-    builder.Services.Configure<ProcessorOptions>(
-        builder.Configuration.GetSection(
-            key: nameof(ProcessorOptions)));
     builder.Services.AddTransient<Processor>();
     builder.Services.AddWindowsService();
 
@@ -38,13 +35,13 @@ try
     host.Services.UseScheduler(scheduler =>
     {
         scheduler.Schedule<Processor>()
-        .EveryFifteenSeconds()
-        .PreventOverlapping(nameof(Processor));
+            .EveryFifteenSeconds()
+            .PreventOverlapping(nameof(Processor));
     });
 
     host.Run();
 }
-catch(Exception ex)
+catch (Exception ex)
 {
     Log.Fatal(ex, "Service has shutdown unexpectedly.");
 }
@@ -52,4 +49,3 @@ finally
 {
     await Log.CloseAndFlushAsync();
 }
-

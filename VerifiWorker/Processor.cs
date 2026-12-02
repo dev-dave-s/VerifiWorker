@@ -6,96 +6,102 @@ using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 using System.Xml.Linq;
+using VerifiWorker.Archer;
+using VerifiWorker.Models;
 using VerifiWorker.Models.Archer;
 using VerifiWorker.Models.Processor;
+using VerifiWorker.Verifi;
 
 namespace VerifiWorker
 {
     public class Processor : IInvocable
     {
-        private readonly ProcessorOptions _options;
+        private readonly List<PlantConfig> _plants;
         private readonly ArcherConnector _archerConnector;
         private readonly VerifiConnector _verifiConnector;
-        private readonly VerifiConnectorLegacy _verifiConnectorLegacy;
         private readonly TicketTracker _ticketTracker;
         private readonly ILogger<Processor> _logger;
 
-        public Processor(IOptions<ProcessorOptions> options,
+        public Processor(IOptions<List<PlantConfig>> plants,
             ArcherConnector archerConnector,
             VerifiConnector verifiConnector,
-            VerifiConnectorLegacy verifiConnectorLegacy,
             ILogger<Processor> logger,
             TicketTracker ticketTracker)
         {
-            _options = options.Value;
+            _plants = plants.Value;
             _archerConnector = archerConnector;
             _verifiConnector = verifiConnector;
-            _verifiConnectorLegacy = verifiConnectorLegacy;
             _logger = logger;
             _ticketTracker = ticketTracker;
         }
 
         public async Task Invoke()
         {
-            var results = await _archerConnector.GetLatestResultsAsync(DateTime.Now.AddHours(-1).ToUniversalTime());
-            var tickets = results.Select(x => x.TicketId).Distinct().ToList();
-            foreach(var ticket in tickets)
+            foreach (var plant in _plants)
             {
-                //var test = _ticketTracker.IsProcessed(ticket);
-                if (!_ticketTracker.IsProcessed(ticket) && _options.EnableNewHub)
+                _logger.LogDebug("[{Plant}] Starting processing.", plant.Name);
+                try
+                {
+                    await ProcessPlant(plant);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "[{Plant}] Unhandled error during processing.", plant.Name);
+                }
+            }
+        }
+
+        private async Task ProcessPlant(PlantConfig plant)
+        {
+            _logger.LogDebug("[{Plant}] Fetching Archer batch records.", plant.Name);
+            var results = await _archerConnector.GetLatestResultsAsync(
+                plant.Archer.ConnectionString,
+                DateTime.Now.AddHours(-2).ToUniversalTime());
+
+            if (results is null || results.Count == 0)
+            {
+                _logger.LogDebug("[{Plant}] Returned no results from archer query.", plant.Name);
+                return;
+            }
+
+            _logger.LogDebug("[{Plant}] Found {Count} archer records.", plant.Name, results.Count);
+
+            var tickets = results.Select(x => x.TicketId).Distinct().ToList();
+
+            foreach (var ticket in tickets)
+            {
+                if (!_ticketTracker.IsHubProcessed(plant.Name, ticket))
                 {
                     var ticketResults = results.Where(x => x.TicketId == ticket).ToList();
-                    var xml = SerializeXML(ticketResults);
-                    if(await _verifiConnector.SendXMLTicket(xml))
+                    var xml = SerializeXML(ticketResults, plant.Processor);
+                    if (await _verifiConnector.SendXMLTicket(xml, plant.Verifi))
                     {
-                        _logger.LogInformation($"Ticket: {ticket} processing completed.");
-                        _ticketTracker.AddTicket(ticket);
-                    }
-                    else 
-                    {
-                        _logger.LogError($"Unable to send ticket: {ticket} to verifi.");
-                    }
-                   
-                }
-                else
-                {
-                    _logger.LogDebug($"Skipping - Ticket: {ticket} Already Processed");
-                }
-
-                if (!_ticketTracker.IsLegacyProcessed(ticket) && _options.EnableLegacy)
-                {
-                    var ticketResults = results.Where(x => x.TicketId == ticket).ToList();
-
-                    var legacyXml = SerializeXML(ticketResults, true);
-                    if (await _verifiConnectorLegacy.SendXMLTicket(legacyXml))
-                    {
-                        _logger.LogInformation($"Ticket: {ticket} legacy connector processing completed.");
-                        _ticketTracker.AddLegacyTicket(ticket);
+                        _logger.LogInformation("[{Plant}] Ticket: {Ticket} sent to hub api.", plant.Name, ticket);
+                        if (!plant.Verifi.IsTestingMode)
+                        {
+                            _ticketTracker.AddHubTicket(plant.Name, ticket);
+                        }
+                        else
+                        {
+                            _logger.LogDebug("[{Plant}] Test mode - skipping database write for ticket: {Ticket}", plant.Name, ticket);
+                        }
                     }
                     else
                     {
-                        _logger.LogError($"Unable to send ticket: {ticket} to verifi legacy connector.");
+                        _logger.LogError("[{Plant}] Unable to send ticket: {Ticket} to verifi hub api.", plant.Name, ticket);
                     }
                 }
                 else
                 {
-                    _logger.LogDebug($"Skipping - (Legacy API) Ticket: {ticket} Already Processed");
+                    _logger.LogDebug("[{Plant}] Skipping - Ticket: {Ticket} Already Processed", plant.Name, ticket);
                 }
             }
-
-
         }
 
-        public string SerializeXML(List<ArcherResult> ticketData, bool isLegacy = false)
+        public string SerializeXML(List<ArcherResult> ticketData, PlantProcessorOptions options)
         {
             var ticketUrl = "https://portal.verificoncrete.com/api/1.3/xml/ticket";
             var typeUrl = "https://portal.verificoncrete.com/api/1.3/xml/common-types";
-
-            if (isLegacy)
-            {
-                ticketUrl = "https://portal.verificoncrete.com/api/1.4/xml/ticket";
-                typeUrl = "https://portal.verificoncrete.com/api/1.4/xml/common-types";
-            }
 
             var header = ticketData.FirstOrDefault();
             DispatchTicketData? dispatchTicket = null;
@@ -137,8 +143,7 @@ namespace VerifiWorker
             List<XAttribute> plantAttributes = new List<XAttribute>();
 
             plantAttributes.Add(new XAttribute("source-system-id", dispatchTicket.PlantNumber));
-            //Only needed for multiple lanes.
-            if (_options.MultiLane)
+            if (options.MultiLane)
             {
                 plantAttributes.Add(new XAttribute("sequence", header.DestinationId));
             }
@@ -150,13 +155,9 @@ namespace VerifiWorker
             XElement driverNameContent = new XElement(nameSpace1 + "driver",
                 new XAttribute("source-system-id", dispatchTicket.DriverNumber), dispatchTicket.DriverName);
 
-            
-
-
             XElement loadsizeContent = new XElement(nameSpace1 + "load-size",
-                new XAttribute("units", GetArcherValue(header.LoadSize, _options.IsMetric).Uom), GetArcherValue(header.LoadSize, _options.IsMetric).Value);
+                new XAttribute("units", _archerConnector.GetArcherValue(header.LoadSize, options.IsMetric).Uom), _archerConnector.GetArcherValue(header.LoadSize, options.IsMetric).Value);
 
-            //*** note slump units is currently hardcoded to mm.
             XElement slumpContent = new XElement(nameSpace1 + "target-slump",
                 new XAttribute("units", "mm"), new XElement(nameSpace2 + "ordered", dispatchTicket.TargetSlump));
 
@@ -165,22 +166,20 @@ namespace VerifiWorker
             XElement batchFinishContent = new XElement(nameSpace1 + "batch-finish-time", header.EndTimeUTC.ToLocalTime());
 
             XElement allowedWaterContent = new XElement(nameSpace1 + "net-allowable-water",
-                new XAttribute("units", GetArcherValue(header.AllowedWater, _options.IsMetric).Uom), GetArcherValue(header.AllowedWater, _options.IsMetric).Value);
+                new XAttribute("units", _archerConnector.GetArcherValue(header.AllowedWater, options.IsMetric).Uom), _archerConnector.GetArcherValue(header.AllowedWater, options.IsMetric).Value);
 
             XElement materialMainContent = new XElement(nameSpace1 + "materials");
             foreach (var item in ticketData)
             {
                 materialMainContent.Add(new XElement(nameSpace1 + "material",
                     new XElement(nameSpace1 + "description", item.DispatchId),
-                    new XElement(nameSpace1 + "target-weight", GetArcherValue(item.Target, _options.IsMetric).Value,
-                        new XAttribute("units", GetArcherValue(item.Target, _options.IsMetric).Uom)),
-                    new XElement(nameSpace1 + "measured-weight", GetArcherValue(item.Actual).Value,
-                        new XAttribute("units", GetArcherValue(item.Actual, _options.IsMetric).Uom)),
+                    new XElement(nameSpace1 + "target-weight", _archerConnector.GetArcherValue(item.Target, options.IsMetric).Value,
+                        new XAttribute("units", _archerConnector.GetArcherValue(item.Target, options.IsMetric).Uom)),
+                    new XElement(nameSpace1 + "measured-weight", _archerConnector.GetArcherValue(item.Actual).Value,
+                        new XAttribute("units", _archerConnector.GetArcherValue(item.Actual, options.IsMetric).Uom)),
                     new XElement(nameSpace1 + "apparent-moisture-percentage", header.Moisture),
                     new XElement(nameSpace1 + "absorption-capacity", item.Absorption),
-                    //*** note specific gravity is currently hard coded to 1.
                     new XElement(nameSpace1 + "specific-gravity", "1")));
-
             }
 
             rootElement.Add(customerContent);
@@ -189,7 +188,7 @@ namespace VerifiWorker
             rootElement.Add(truckContent);
             rootElement.Add(driverNameContent);
 
-            if (_options.IsRegionalPrefix)
+            if (options.IsRegionalPrefix)
             {
                 XElement mixContent = new XElement(nameSpace1 + "mix",
                     new XElement(nameSpace1 + "mix-code", "R" + dispatchTicket.MixCode));
@@ -201,7 +200,7 @@ namespace VerifiWorker
                     new XElement(nameSpace1 + "mix-code", dispatchTicket.MixCode));
                 rootElement.Add(mixContent);
             }
-            
+
             rootElement.Add(loadsizeContent);
             rootElement.Add(slumpContent);
             rootElement.Add(batchStartContent);
@@ -219,10 +218,10 @@ namespace VerifiWorker
             var dispatchTicketData = new List<DispatchTicketItem>();
 
             var values = dispatchTicket.Split("\t");
-            for(int i = 0; i < values.Length; i++)
+            for (int i = 0; i < values.Length; i++)
             {
                 var test = values[i].Substring(0, values[i].IndexOf("="));
-                var name = values[i].Substring(values[i].IndexOf("=")+1);
+                var name = values[i].Substring(values[i].IndexOf("=") + 1);
                 dispatchTicketData.Add(new DispatchTicketItem
                 {
                     Id = int.Parse(values[i].Substring(0, values[i].IndexOf("="))),
@@ -230,10 +229,7 @@ namespace VerifiWorker
                 });
             }
 
-
-
             //Mix Code 5
-
             result.MixCode = ExtractField(5, dispatchTicketData);
             //Ordered Slump 7
             result.TargetSlump = ExtractField(7, dispatchTicketData);
@@ -263,84 +259,10 @@ namespace VerifiWorker
             return result;
         }
 
-        public ArcherValue GetArcherValue(string value, bool isMetric = true)
-        {
-            if (isMetric)
-            {
-                ArcherValue result = new ArcherValue();
-                if (value.Contains(" l") || value.Contains("l"))
-                {
-                    var amount = value.Substring(0, value.IndexOf("l")).Trim();
-                    var unit = value.Substring(value.IndexOf("l"), 1);
-                    result.Value = Math.Round(decimal.Parse(amount), 4);
-                    result.Uom = unit;
-                }
-
-                if (value.Contains("kg"))
-                {
-                    var amount = value.Substring(0, value.IndexOf("k")).Trim();
-                    var unit = value.Substring(value.IndexOf("k"), 2);
-                    result.Value = Math.Round(decimal.Parse(amount), 4);
-                    result.Uom = unit;
-                }
-
-                if (value.Contains("m3"))
-                {
-                    var amount = value.Substring(0, value.IndexOf("m")).Trim();
-                    var unit = value.Substring(value.IndexOf("m"), 2);
-                    result.Value = Math.Round(decimal.Parse(amount), 4);
-                    result.Uom = unit;
-                }
-
-                return result;
-            }
-            else
-            {
-                ArcherValue result = new ArcherValue();
-                //gal
-                if (value.Contains("g"))
-                {
-                    var amount = value.Substring(0, value.IndexOf("g")).Trim();
-                    var unit = value.Substring(value.IndexOf("g"), 3);
-                    result.Value = Math.Round(decimal.Parse(amount), 4);
-                    result.Uom = unit;
-                }
-
-                //in
-                if (value.Contains("in"))
-                {
-                    var amount = value.Substring(0, value.IndexOf("i")).Trim();
-                    var unit = value.Substring(value.IndexOf("i"), 2);
-                    result.Value = Math.Round(decimal.Parse(amount), 4);
-                    result.Uom = unit;
-                }
-
-                //lb
-                if (value.Contains("lb"))
-                {
-                    var amount = value.Substring(0, value.IndexOf("l")).Trim();
-                    var unit = value.Substring(value.IndexOf("l"), 2);
-                    result.Value = Math.Round(decimal.Parse(amount), 4);
-                    result.Uom = unit;
-                }
-
-                //y3
-                if (value.Contains("y3"))
-                {
-                    var amount = value.Substring(0, value.IndexOf("y")).Trim();
-                    var unit = value.Substring(value.IndexOf("y"), 2);
-                    result.Value = Math.Round(decimal.Parse(amount), 4);
-                    result.Uom = unit;
-                }
-
-                return result;
-            }
-        }
-
-        public string ExtractField(int fieldNumber, List<DispatchTicketItem> Data)
+        private string ExtractField(int fieldNumber, List<DispatchTicketItem> Data)
         {
             var search = Data.FirstOrDefault(x => x.Id == fieldNumber);
-            if(search == null)
+            if (search == null)
             {
                 return string.Empty;
             }
